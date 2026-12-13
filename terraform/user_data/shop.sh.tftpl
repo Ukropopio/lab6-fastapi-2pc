@@ -1,0 +1,66 @@
+#!/bin/bash
+set -euxo pipefail
+exec > >(tee /var/log/lab6-user-data.log | logger -t user-data -s 2>/dev/console) 2>&1
+dnf update -y
+dnf install -y python3 python3-pip git mariadb105 awscli-2
+mkdir -p /opt/lab6
+python3 -m venv /opt/lab6/venv
+cd /opt/lab6
+git clone --branch '${repo_branch}' --depth 1 '${repo_url}' repo
+cd /opt/lab6/repo
+/opt/lab6/venv/bin/pip install --upgrade pip
+/opt/lab6/venv/bin/pip install -r requirements.txt
+cat > /etc/lab6-bootstrap.env <<'ENV'
+DB_HOST=${db_host}
+DB_PORT=3306
+DB_MASTER_USER=${db_master_username}
+DB_MASTER_PASSWORD=${db_master_password}
+SHOP_DB_PASSWORD=${shop_db_password}
+WAREHOUSE_DB_PASSWORD=${warehouse_db_password}
+BANK_DB_PASSWORD=${bank_db_password}
+ENV
+chmod 600 /etc/lab6-bootstrap.env
+set -a
+source /etc/lab6-bootstrap.env
+set +a
+/opt/lab6/venv/bin/python /opt/lab6/repo/scripts/bootstrap_db.py
+rm -f /etc/lab6-bootstrap.env
+cat > /etc/lab6-shop.env <<'ENV'
+DB_HOST=${db_host}
+DB_PORT=3306
+DB_USER=shop_user
+DB_PASSWORD=${shop_db_password}
+DB_NAME=shop
+DB_CONNECT_TIMEOUT=5
+WAREHOUSE_URL=${warehouse_url}
+BANK_URL=${bank_url}
+INTERNAL_API_TOKEN=${internal_api_token}
+S3_BUCKET=${s3_bucket}
+AWS_REGION=${aws_region}
+DECISION_DELAY=0
+PROTOCOL=2pc
+PORT=8080
+SERVICE_TIMEOUT=3
+ENV
+chmod 600 /etc/lab6-shop.env
+cat > /etc/systemd/system/shop.service <<'UNIT'
+[Unit]
+Description=Lab 6 Shop coordinator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/lab6/repo
+EnvironmentFile=/etc/lab6-shop.env
+ExecStartPre=/opt/lab6/venv/bin/python /opt/lab6/repo/scripts/wait_db.py
+ExecStart=/opt/lab6/venv/bin/uvicorn services.shop.app:app --host 0.0.0.0 --port 8080
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now shop.service

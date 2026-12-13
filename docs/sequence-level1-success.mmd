@@ -1,0 +1,19 @@
+sequenceDiagram
+  participant U as Buyer
+  participant S as FastAPI Shop
+  participant W as FastAPI Warehouse
+  participant B as FastAPI Bank
+  participant D as RDS MySQL
+  participant R as S3
+  U->>S: POST /orders
+  S->>W: POST /internal/reserve
+  W->>D: Conditional UPDATE stock WHERE qty >= requested
+  D-->>W: One row updated
+  W-->>S: 200 RESERVED
+  S->>B: POST /internal/charge
+  B->>D: Conditional UPDATE balance WHERE balance >= amount
+  D-->>B: One row updated
+  B-->>S: 200 CHARGED
+  S->>D: UPDATE orders SET CONFIRMED
+  S->>R: PutObject receipts/{order_id}.json
+  S-->>U: 201 CONFIRMED

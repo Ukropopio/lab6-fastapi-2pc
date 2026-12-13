@@ -1,0 +1,101 @@
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root-local-pass
+    ports:
+      - "3307:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-proot-local-pass"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  db-init:
+    image: python:3.13-slim
+    working_dir: /app
+    volumes:
+      - .:/app
+    command: sh -c "pip install -q -r requirements.txt && python scripts/bootstrap_db.py"
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_MASTER_USER: root
+      DB_MASTER_PASSWORD: root-local-pass
+      SHOP_DB_PASSWORD: shop-local-pass
+      WAREHOUSE_DB_PASSWORD: warehouse-local-pass
+      BANK_DB_PASSWORD: bank-local-pass
+    depends_on:
+      mysql:
+        condition: service_healthy
+    restart: "no"
+
+  warehouse:
+    image: python:3.13-slim
+    working_dir: /app
+    volumes: [".:/app"]
+    command: sh -c "pip install -q -r requirements.txt && python scripts/wait_db.py && python -m uvicorn services.warehouse.app:app --host 0.0.0.0 --port 8081"
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: warehouse_user
+      DB_PASSWORD: warehouse-local-pass
+      DB_NAME: warehouse
+      INTERNAL_API_TOKEN: local-only-change-me
+      PORT: 8081
+    ports: ["8081:8081"]
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+
+  bank:
+    image: python:3.13-slim
+    working_dir: /app
+    volumes: [".:/app"]
+    command: sh -c "pip install -q -r requirements.txt && python scripts/wait_db.py && python -m uvicorn services.bank.app:app --host 0.0.0.0 --port 8082"
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: bank_user
+      DB_PASSWORD: bank-local-pass
+      DB_NAME: bank
+      INTERNAL_API_TOKEN: local-only-change-me
+      PORT: 8082
+    ports: ["8082:8082"]
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+
+  shop:
+    image: python:3.13-slim
+    working_dir: /app
+    volumes: [".:/app"]
+    command: sh -c "pip install -q -r requirements.txt && python scripts/wait_db.py && python -m uvicorn services.shop.app:app --host 0.0.0.0 --port 8080"
+    environment:
+      DB_HOST: mysql
+      DB_PORT: 3306
+      DB_USER: shop_user
+      DB_PASSWORD: shop-local-pass
+      DB_NAME: shop
+      SHOP_URL: http://shop:8080
+      WAREHOUSE_URL: http://warehouse:8081
+      BANK_URL: http://bank:8082
+      INTERNAL_API_TOKEN: local-only-change-me
+      S3_BUCKET: ""
+      AWS_REGION: us-east-1
+      DECISION_DELAY: 0
+      PROTOCOL: 2pc
+      PORT: 8080
+    ports: ["8080:8080"]
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      warehouse:
+        condition: service_started
+      bank:
+        condition: service_started
+
+volumes:
+  mysql_data:

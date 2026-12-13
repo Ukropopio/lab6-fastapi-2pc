@@ -1,0 +1,31 @@
+flowchart LR
+  Internet((Internet))
+  S3[(Amazon S3\nreceipts/ and backups/)]
+
+  subgraph VPC[Default VPC — us-east-1]
+    subgraph SGShop[Security Group: shop-sg]
+      Shop[EC2 t3.micro\nFastAPI Shop :8080\n2PC coordinator]
+    end
+
+    subgraph SGParticipants[Security Groups: warehouse-sg / bank-sg]
+      Warehouse[EC2 t3.micro\nFastAPI Warehouse :8081]
+      Bank[EC2 t3.micro\nFastAPI Bank :8082]
+    end
+
+    subgraph SGRDS[Security Group: rds-sg — inbound MySQL only from app SGs]
+      RDS[(One Amazon RDS MySQL\nDB: shop | warehouse | bank)]
+    end
+  end
+
+  Internet -->|HTTP 8080 only| Shop
+  Shop -->|Internal HTTP 8081| Warehouse
+  Shop -->|Internal HTTP 8082| Bank
+  Shop -->|TCP 3306 / shop DB| RDS
+  Warehouse -->|TCP 3306 / warehouse DB| RDS
+  Bank -->|TCP 3306 / bank DB| RDS
+  Shop -->|LabInstanceProfile / PutObject| S3
+  Shop -.->|2PC prepare / commit / abort| Warehouse
+  Shop -.->|2PC prepare / commit / abort| Bank
+
+  classDef net fill:#f4f4f4,stroke:#777,color:#111;
+  class Internet net;

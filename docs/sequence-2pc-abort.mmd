@@ -1,0 +1,26 @@
+sequenceDiagram
+  participant C as Shop / Coordinator
+  participant W as Warehouse
+  participant B as Bank
+  participant D as Shop DB (tx_log)
+  C->>D: INSERT order PENDING + tx STARTED
+  par Prepare
+    C->>W: prepare
+    W->>W: Reserve stock; PREPARED
+    W-->>C: YES
+  and
+    C->>B: prepare
+    B->>B: Balance check fails
+    B-->>C: NO insufficient_funds
+  end
+  C->>D: Persist ABORT + order FAILED
+  par Abort
+    C->>W: abort
+    W->>W: Release reserved stock; ABORTED
+    W-->>C: ABORTED
+  and
+    C->>B: abort
+    B->>B: Record ABORTED (no debit)
+    B-->>C: ABORTED
+  end
+  C-->>C: HTTP 402 insufficient_funds

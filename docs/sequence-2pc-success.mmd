@@ -1,0 +1,28 @@
+sequenceDiagram
+  participant C as Shop / Coordinator
+  participant W as Warehouse
+  participant B as Bank
+  participant D as Shop DB (tx_log)
+  participant S as S3
+  C->>D: INSERT order PENDING + tx STARTED
+  par Phase 1: prepare
+    C->>W: POST /tx/id/prepare (product, qty)
+    W->>W: Conditional UPDATE stock; persist PREPARED
+    W-->>C: YES
+  and
+    C->>B: POST /tx/id/prepare (user, amount)
+    B->>B: Conditional UPDATE balance; persist PREPARED
+    B-->>C: YES
+  end
+  C->>D: Persist COMMIT + order CONFIRMED
+  par Phase 2: commit
+    C->>W: POST /tx/id/commit
+    W->>W: PREPARED -> COMMITTED
+    W-->>C: COMMITTED
+  and
+    C->>B: POST /tx/id/commit
+    B->>B: PREPARED -> COMMITTED
+    B-->>C: COMMITTED
+  end
+  C->>S: PutObject receipts/order_id.json
+  C-->>C: HTTP 201 CONFIRMED
