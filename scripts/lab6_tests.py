@@ -13,6 +13,7 @@ import datetime as dt
 import json
 import os
 import statistics
+import subprocess
 import sys
 import threading
 import time
@@ -347,74 +348,381 @@ def cmd_1_3(args: argparse.Namespace) -> None:
     print(f"Saved results: {json_path}")
 
 
+def _walk_dicts(value: Any):
+    """Yield dictionaries from a nested JSON response."""
+    if isinstance(value, dict):
+        yield value
+        for child in value.values():
+            yield from _walk_dicts(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _walk_dicts(child)
+
+
+def _truthy_flag(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value == 1
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "y", "acked"}
+    return False
+
+
+def _tx_record(body: Any) -> dict[str, Any] | None:
+    """Find the most recent-looking tx-log record in several possible API shapes."""
+    records = []
+    for item in _walk_dicts(body):
+        keys = {str(k).lower() for k in item}
+        if "decision" in keys or {"warehouse_acked", "bank_acked"}.intersection(keys):
+            records.append(item)
+    return records[-1] if records else None
+
+
+def _decision(record: dict[str, Any] | None) -> str | None:
+    if not record:
+        return None
+    value = record.get("decision")
+    return str(value).upper() if value is not None else None
+
+
+def get_admin_json(shop_url: str, endpoint: str, timeout: float = 5.0) -> tuple[int, Any]:
+    status, body, _ = http_json("GET", f"{shop_url.rstrip('/')}{endpoint}", timeout=timeout)
+    return status, body
+
+
+def _participant_state(body: Any, participant: str) -> tuple[bool, bool, Any]:
+    """Return (record_exists, explicitly_prepared, raw participant payload)."""
+    if not isinstance(body, dict):
+        return False, False, None
+    data = body.get(participant)
+    exists = bool(data)
+    states = []
+    for record in _walk_dicts(data):
+        for key in ("state", "status", "tx_state"):
+            value = record.get(key)
+            if value is not None:
+                states.append(str(value).upper())
+    if isinstance(data, list) and data and not states:
+        for item in data:
+            if isinstance(item, str):
+                states.append(item.upper())
+    explicitly_prepared = "PREPARED" in states
+    # If the endpoint exposes explicit states, require PREPARED. If it only
+    # exposes the participant's transaction records, report presence separately.
+    has_explicit_state = bool(states)
+    return exists, explicitly_prepared if has_explicit_state else False, data
+
+
+def wait_for_participants(args: argparse.Namespace, timeout: float) -> dict[str, Any]:
+    """Wait until both participant APIs explicitly report PREPARED."""
+    deadline = time.monotonic() + timeout
+    last_body: Any = None
+    while time.monotonic() < deadline:
+        status, body = get_admin_json(args.shop_url, "/admin/participants", timeout=5.0)
+        last_body = body
+        if status == 200:
+            w_exists, w_prepared, _ = _participant_state(body, "warehouse")
+            b_exists, b_prepared, _ = _participant_state(body, "bank")
+            if w_exists and b_exists and w_prepared and b_prepared:
+                return {
+                    "http_status": status,
+                    "body": body,
+                    "warehouse_prepared_explicitly": True,
+                    "bank_prepared_explicitly": True,
+                    "prepared_state_exposed": True,
+                }
+        time.sleep(0.5)
+    raise RuntimeError(
+        "Timed out waiting for BOTH participants to explicitly report state=PREPARED in "
+        "/admin/participants. This test will not treat mere record presence as proof of PREPARED. "
+        f"Last response: {json.dumps(last_body, ensure_ascii=False)[:2500]}"
+    )
+
+
+def wait_for_tx(args: argparse.Namespace, predicate, timeout: float, description: str) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        status, body = get_admin_json(args.shop_url, "/admin/tx-log", timeout=5.0)
+        record = _tx_record(body) if status == 200 else None
+        last = {"http_status": status, "body": body, "record": record}
+        if record and predicate(record):
+            return last
+        time.sleep(1.0)
+    raise RuntimeError(f"Timed out waiting for {description}. Last tx-log response: {json.dumps(last, ensure_ascii=False)[:2500]}")
+
+
+def _wait_health(url: str, should_be_up: bool, timeout: float = 90.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status, _, _ = http_json("GET", f"{url.rstrip('/')}/health", timeout=3.0)
+        is_up = status == 200
+        if is_up == should_be_up:
+            return True
+        time.sleep(1.0)
+    return False
+
+
+def _wait_user_confirmed(message: str) -> None:
+    try:
+        input(message)
+    except EOFError as exc:
+        raise RuntimeError("Interactive confirmation is required for this failure-injection scenario.") from exc
+
+
+def _save_scenario(args: argparse.Namespace, scenario: str, data: dict[str, Any]) -> str:
+    slug = utc_now_slug()
+    path = os.path.join(args.results_dir, f"scenario_{scenario.replace('.', '_')}_{slug}.json")
+    data.update({"scenario": scenario, "timestamp_utc": slug, "shop_url": args.shop_url})
+    save_json(path, data)
+    print(f"Saved results: {path}")
+    return path
+
+
+def _print_state_and_summary(args: argparse.Namespace) -> tuple[dict[str, Any], dict[str, Any]]:
+    state_res = get_state(args.shop_url, timeout=args.timeout)
+    summary = summarize_state(state_res)
+    print("=== GET /state ===")
+    print(json.dumps(state_res, indent=2, ensure_ascii=False))
+    print("=== SUMMARY ===")
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    return state_res, summary
+
+
 def cmd_2_1(args: argparse.Namespace) -> None:
+    """Normal 2PC: first purchase COMMIT, second purchase ABORTs on low balance."""
     reset_info = do_reset_or_exit(args.shop_url, args.timeout) if not args.no_reset else None
     first = post_order(args.shop_url, "u1", "p1", 1, timeout=args.timeout)
-    print("=== 2.1 First order (u1 - expected 201 CONFIRMED) ===")
+    print("=== 2.1 First order (expected 201 CONFIRMED / COMMIT) ===")
     print(json.dumps(first, indent=2, ensure_ascii=False))
 
     second = post_order(args.shop_url, "u1", "p1", 1, timeout=args.timeout)
-    print("=== 2.1 Second order (u1 - expected 402 insufficient_funds / ABORT) ===")
+    print("=== 2.1 Second order (expected 402 insufficient_funds / ABORT) ===")
     print(json.dumps(second, indent=2, ensure_ascii=False))
 
-    state_res = get_state(args.shop_url, timeout=args.timeout)
-    print("=== GET /state ===")
-    print(json.dumps(state_res, indent=2, ensure_ascii=False))
-
-    summary = summarize_state(state_res)
-    print("=== SUMMARY ===")
-    print(json.dumps(summary, indent=2, ensure_ascii=False))
-
-    slug = utc_now_slug()
-    json_path = os.path.join(args.results_dir, f"scenario_2_1_{slug}.json")
-    save_json(
-        json_path,
-        {
-            "scenario": "2.1",
-            "timestamp_utc": slug,
-            "shop_url": args.shop_url,
-            "reset": reset_info,
-            "first_order": first,
-            "second_order": second,
-            "state": state_res,
-            "summary": summary,
-        },
-    )
-    print(f"Saved results: {json_path}")
+    state_res, summary = _print_state_and_summary(args)
+    checks = {
+        "first_order_committed": first["http_status"] == 201 and first["order_status"] == "CONFIRMED",
+        "second_order_aborted_for_insufficient_funds": second["http_status"] == 402 and second["error"] == "insufficient_funds",
+        "one_confirmed_one_failed": summary.get("confirmed") == 1 and summary.get("failed") == 1,
+        "no_pending": summary.get("pending") == 0,
+        "stock_decremented_once": summary.get("stock_p1") == 9,
+        "u1_balance_500": isinstance(state_res.get("body"), dict)
+        and state_res["body"].get("balances", {}).get("u1") == 500,
+    }
+    print("=== ASSERTIONS ===")
+    print(json.dumps(checks, indent=2, ensure_ascii=False))
+    _save_scenario(args, "2.1", {"reset": reset_info, "first_order": first, "second_order": second,
+                                  "state": state_res, "summary": summary, "checks": checks,
+                                  "passed": all(checks.values())})
+    if not all(checks.values()):
+        raise RuntimeError("Scenario 2.1 did not meet all expected assertions.")
 
 
-def cmd_single_order(args: argparse.Namespace, scenario_name: str) -> None:
+def cmd_2_2(args: argparse.Namespace) -> None:
+    """Stop Bank before PREPARE, then verify the Shop aborts the order."""
     reset_info = do_reset_or_exit(args.shop_url, args.timeout) if not args.no_reset else None
-    order_res = post_order(args.shop_url, args.user, args.product, args.qty, timeout=args.timeout)
-    print(f"=== SCENARIO {scenario_name} POST /orders ({args.user}) ===")
+    bank_url = args.bank_url.strip() if args.bank_url else ""
+    print("\nSCENARIO 2.2: Bank must be stopped BEFORE the order request.")
+    print("On the Bank EC2 instance run: sudo systemctl stop bank")
+    _wait_user_confirmed("After stopping Bank, press Enter here to continue: ")
+    bank_stopped = True
+    try:
+        if bank_url and _wait_health(bank_url, should_be_up=True, timeout=3.0):
+            raise RuntimeError("Bank /health still responds with HTTP 200. It is not stopped; refusing to run a false-positive test.")
+        order_res = post_order(args.shop_url, args.user, args.product, args.qty, timeout=args.timeout)
+        print("=== 2.2 POST /orders while Bank is stopped (expected HTTP 503 / ABORT) ===")
+        print(json.dumps(order_res, indent=2, ensure_ascii=False))
+    finally:
+        print("\nRestore Bank now: on the Bank EC2 instance run: sudo systemctl start bank")
+        _wait_user_confirmed("After starting Bank, press Enter here: ")
+        if bank_url and not _wait_health(bank_url, should_be_up=True, timeout=90.0):
+            raise RuntimeError("Bank did not become healthy at the supplied --bank-url after restart.")
+        bank_stopped = False
+
+    state_res, summary = _print_state_and_summary(args)
+    checks = {
+        "request_failed_with_service_unavailable": order_res["http_status"] == 503
+        or (order_res.get("error") == "service_unavailable"),
+        "no_confirmed_orders": summary.get("confirmed") == 0,
+        "one_failed_order": summary.get("failed") == 1,
+        "no_pending_orders": summary.get("pending") == 0,
+        "stock_not_decremented": summary.get("stock_p1") == 10,
+        "u1_balance_unchanged": isinstance(state_res.get("body"), dict)
+        and state_res["body"].get("balances", {}).get(args.user) == 1500,
+    }
+    print("=== ASSERTIONS ===")
+    print(json.dumps(checks, indent=2, ensure_ascii=False))
+    _save_scenario(args, "2.2", {"reset": reset_info, "order": order_res, "state": state_res,
+                                  "summary": summary, "checks": checks, "passed": all(checks.values()),
+                                  "bank_url_checked": bool(bank_url)})
+    if not all(checks.values()):
+        raise RuntimeError("Scenario 2.2 did not meet all expected assertions. Check that Bank was actually stopped during PREPARE.")
+
+
+def cmd_2_3(args: argparse.Namespace) -> None:
+    """Kill the Shop coordinator while participants are prepared; verify recovery ABORT."""
+    reset_info = do_reset_or_exit(args.shop_url, args.timeout) if not args.no_reset else None
+
+    # This scenario must run on the Shop EC2 host. It kills only the systemd
+    # service, not this independent Python test-runner process.
+    try:
+        restart_policy = subprocess.run(
+            ["sudo", "-n", "systemctl", "show", args.shop_service, "--property=Restart", "--value"],
+            check=True, capture_output=True, text=True, timeout=10,
+        ).stdout.strip().lower()
+    except Exception as exc:
+        raise RuntimeError(f"Cannot inspect systemd service {args.shop_service!r} with passwordless sudo: {exc}") from exc
+    if restart_policy != "always":
+        raise RuntimeError(f"{args.shop_service} Restart policy is {restart_policy!r}, expected 'always'. Set Restart=always first.")
+
+    print("\nSCENARIO 2.3 requires DECISION_DELAY=30 (or another sufficiently long delay) in the Shop service environment.")
+    _wait_user_confirmed("Confirm DECISION_DELAY is configured and Shop has been restarted; press Enter: ")
+
+    future_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = future_pool.submit(post_order, args.shop_url, args.user, args.product, args.qty, args.timeout)
+    participants = wait_for_participants(args, timeout=args.decision_timeout)
+    print("=== Participants observed before killing Shop ===")
+    print(json.dumps(participants, indent=2, ensure_ascii=False))
+
+    tx_status, tx_body = get_admin_json(args.shop_url, "/admin/tx-log", timeout=5.0)
+    tx_record = _tx_record(tx_body) if tx_status == 200 else None
+    if tx_record and _decision(tx_record) in {"COMMIT", "ABORT"}:
+        future_pool.shutdown(wait=False, cancel_futures=True)
+        raise RuntimeError(f"Shop already decided {_decision(tx_record)}; increase DECISION_DELAY and retry. No kill was sent.")
+
+    print(f"Sending SIGKILL to systemd service {args.shop_service} ...")
+    try:
+        subprocess.run(
+            ["sudo", "-n", "systemctl", "kill", "--signal=SIGKILL", args.shop_service],
+            check=True, capture_output=True, text=True, timeout=10,
+        )
+    except Exception as exc:
+        future_pool.shutdown(wait=False, cancel_futures=True)
+        raise RuntimeError(f"Could not SIGKILL {args.shop_service}: {exc}") from exc
+
+    if not _wait_health(args.shop_url, should_be_up=True, timeout=90.0):
+        future_pool.shutdown(wait=False, cancel_futures=True)
+        raise RuntimeError("Shop did not return to HTTP 200 on /health. Check systemd status before continuing.")
+
+    recovered = wait_for_tx(args, lambda r: _decision(r) == "ABORT", timeout=args.decision_timeout,
+                            description="Recovery to record ABORT for the undecided STARTED transaction")
+    try:
+        order_res = future.result(timeout=args.timeout + 10)
+    except Exception as exc:
+        order_res = {"client_exception": str(exc)}
+    finally:
+        future_pool.shutdown(wait=False, cancel_futures=True)
+
+    state_res, summary = _print_state_and_summary(args)
+    checks = {
+        "recovery_recorded_abort": _decision(recovered.get("record")) == "ABORT",
+        "no_confirmed_orders": summary.get("confirmed") == 0,
+        "one_failed_order": summary.get("failed") == 1,
+        "no_pending_orders": summary.get("pending") == 0,
+        "stock_restored": summary.get("stock_p1") == 10,
+        "user_balance_restored": isinstance(state_res.get("body"), dict)
+        and state_res["body"].get("balances", {}).get(args.user) == 1500,
+    }
+    print("=== ORDER CLIENT RESULT (connection loss is expected if Shop was killed mid-request) ===")
     print(json.dumps(order_res, indent=2, ensure_ascii=False))
+    print("=== RECOVERY TX-LOG ===")
+    print(json.dumps(recovered, indent=2, ensure_ascii=False))
+    print("=== ASSERTIONS ===")
+    print(json.dumps(checks, indent=2, ensure_ascii=False))
+    _save_scenario(args, "2.3", {"reset": reset_info, "order_client": order_res, "participants_before_kill": participants,
+                                  "recovered_tx": recovered, "state": state_res, "summary": summary,
+                                  "checks": checks, "passed": all(checks.values()),
+                                  "shop_service": args.shop_service})
+    if not all(checks.values()):
+        raise RuntimeError("Scenario 2.3 did not meet all recovery assertions.")
 
-    state_res = None
-    summary = None
-    if not args.skip_state:
-        state_res = get_state(args.shop_url, timeout=args.timeout)
-        print("=== GET /state ===")
-        print(json.dumps(state_res, indent=2, ensure_ascii=False))
-        summary = summarize_state(state_res)
-        print("=== SUMMARY ===")
-        print(json.dumps(summary, indent=2, ensure_ascii=False))
 
-    slug = utc_now_slug()
-    safe_scen = scenario_name.replace(".", "_")
-    json_path = os.path.join(args.results_dir, f"scenario_{safe_scen}_{slug}.json")
-    save_json(
-        json_path,
-        {
-            "scenario": scenario_name,
-            "timestamp_utc": slug,
-            "shop_url": args.shop_url,
-            "reset": reset_info,
-            "order": order_res,
-            "state": state_res,
-            "summary": summary,
-        },
-    )
-    print(f"Saved results: {json_path}")
+def cmd_2_4(args: argparse.Namespace) -> None:
+    """Stop Bank after PREPARE, observe durable COMMIT + partial ACK, restart Bank and retry."""
+    reset_info = do_reset_or_exit(args.shop_url, args.timeout) if not args.no_reset else None
+    bank_url = args.bank_url.strip() if args.bank_url else ""
+
+    print("\nSCENARIO 2.4 requires DECISION_DELAY=120 (or enough time to stop Bank after PREPARE and before COMMIT delivery).")
+    _wait_user_confirmed("Confirm DECISION_DELAY is configured and Shop has been restarted; press Enter: ")
+
+    future_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    future = future_pool.submit(post_order, args.shop_url, args.user, args.product, args.qty, args.timeout)
+    participants = wait_for_participants(args, timeout=args.decision_timeout)
+    print("=== Participants observed before stopping Bank ===")
+    print(json.dumps(participants, indent=2, ensure_ascii=False))
+
+    bank_stopped = False
+    try:
+        print("On the Bank EC2 instance run NOW: sudo systemctl stop bank")
+        _wait_user_confirmed("After stopping Bank, press Enter here: ")
+        bank_stopped = True
+        if bank_url and _wait_health(bank_url, should_be_up=True, timeout=3.0):
+            raise RuntimeError("Bank /health still responds with HTTP 200. It is not stopped; refusing to continue.")
+
+        partial = wait_for_tx(
+            args,
+            lambda r: _decision(r) == "COMMIT"
+            and _truthy_flag(r.get("warehouse_acked"))
+            and not _truthy_flag(r.get("bank_acked")),
+            timeout=args.decision_timeout,
+            description="COMMIT with warehouse_acked=1 and bank_acked=0",
+        )
+        print("=== Durable COMMIT with one missing ACK ===")
+        print(json.dumps(partial, indent=2, ensure_ascii=False))
+
+        print("Restart Bank now: on the Bank EC2 instance run: sudo systemctl start bank")
+        _wait_user_confirmed("After starting Bank, press Enter here: ")
+        if bank_url and not _wait_health(bank_url, should_be_up=True, timeout=90.0):
+            raise RuntimeError("Bank did not become healthy at the supplied --bank-url after restart.")
+        bank_stopped = False
+
+        completed = wait_for_tx(
+            args,
+            lambda r: _decision(r) == "COMMIT"
+            and _truthy_flag(r.get("warehouse_acked"))
+            and _truthy_flag(r.get("bank_acked")),
+            timeout=args.decision_timeout,
+            description="both warehouse_acked=1 and bank_acked=1 after Bank recovery",
+        )
+        order_res = future.result(timeout=args.timeout + 10)
+    finally:
+        if bank_stopped:
+            print("IMPORTANT: Bank still needs to be restored. On Bank EC2 run: sudo systemctl start bank")
+            try:
+                _wait_user_confirmed("After starting Bank, press Enter here: ")
+            except RuntimeError:
+                pass
+        future_pool.shutdown(wait=False, cancel_futures=True)
+
+    state_res, summary = _print_state_and_summary(args)
+    checks = {
+        "commit_persisted_before_bank_recovery": _decision(partial.get("record")) == "COMMIT",
+        "warehouse_acknowledged_before_bank_recovery": _truthy_flag(partial["record"].get("warehouse_acked")),
+        "bank_not_acked_before_recovery": not _truthy_flag(partial["record"].get("bank_acked")),
+        "both_participants_acked_after_recovery": _truthy_flag(completed["record"].get("warehouse_acked"))
+        and _truthy_flag(completed["record"].get("bank_acked")),
+        "order_confirmed": order_res.get("http_status") == 201 and order_res.get("order_status") == "CONFIRMED",
+        "one_confirmed_no_failed_or_pending": summary.get("confirmed") == 1
+        and summary.get("failed") == 0 and summary.get("pending") == 0,
+        "stock_decremented_once": summary.get("stock_p1") == 9,
+        "u1_balance_decremented_once": isinstance(state_res.get("body"), dict)
+        and state_res["body"].get("balances", {}).get(args.user) == 500,
+    }
+    print("=== ORDER RESULT ===")
+    print(json.dumps(order_res, indent=2, ensure_ascii=False))
+    print("=== FINAL TX-LOG ===")
+    print(json.dumps(completed, indent=2, ensure_ascii=False))
+    print("=== ASSERTIONS ===")
+    print(json.dumps(checks, indent=2, ensure_ascii=False))
+    _save_scenario(args, "2.4", {"reset": reset_info, "participants_before_bank_stop": participants,
+                                  "partial_commit": partial, "completed_commit": completed,
+                                  "order": order_res, "state": state_res, "summary": summary,
+                                  "checks": checks, "passed": all(checks.values()),
+                                  "bank_url_checked": bool(bank_url)})
+    if not all(checks.values()):
+        raise RuntimeError("Scenario 2.4 did not meet all commit-delivery/retry assertions.")
 
 
 def cmd_2_5_prep(args: argparse.Namespace) -> None:
@@ -500,7 +808,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_2_1.add_argument("--no-reset", action="store_true")
     p_2_1.set_defaults(func=cmd_2_1)
 
-    for scen_id, default_user in [("2.2", "u1"), ("2.3", "u1"), ("2.4", "u1"), ("2.5-u10", "u10"), ("2.5-u11", "u11")]:
+    p_2_2 = sub.add_parser("2.2", help="Scenario 2.2: stop Bank before PREPARE and verify ABORT")
+    p_2_2.add_argument("--user", default="u1")
+    p_2_2.add_argument("--product", default="p1")
+    p_2_2.add_argument("--qty", type=int, default=1)
+    p_2_2.add_argument("--bank-url", default=os.environ.get("BANK_URL", ""), help="Optional Bank base URL for /health verification")
+    p_2_2.add_argument("--no-reset", action="store_true")
+    p_2_2.set_defaults(func=cmd_2_2)
+
+    p_2_3 = sub.add_parser("2.3", help="Scenario 2.3: SIGKILL Shop during PREPARED and verify recovery ABORT")
+    p_2_3.add_argument("--user", default="u1")
+    p_2_3.add_argument("--product", default="p1")
+    p_2_3.add_argument("--qty", type=int, default=1)
+    p_2_3.add_argument("--shop-service", default=os.environ.get("SHOP_SYSTEMD_SERVICE", "shop.service"))
+    p_2_3.add_argument("--decision-timeout", type=float, default=210.0)
+    p_2_3.add_argument("--no-reset", action="store_true")
+    p_2_3.set_defaults(func=cmd_2_3)
+
+    p_2_4 = sub.add_parser("2.4", help="Scenario 2.4: stop Bank after PREPARE, then retry COMMIT delivery")
+    p_2_4.add_argument("--user", default="u1")
+    p_2_4.add_argument("--product", default="p1")
+    p_2_4.add_argument("--qty", type=int, default=1)
+    p_2_4.add_argument("--bank-url", default=os.environ.get("BANK_URL", ""), help="Optional Bank base URL for /health verification")
+    p_2_4.add_argument("--decision-timeout", type=float, default=240.0)
+    p_2_4.add_argument("--no-reset", action="store_true")
+    p_2_4.set_defaults(func=cmd_2_4)
+
+    for scen_id, default_user in [("2.5-u10", "u10"), ("2.5-u11", "u11")]:
         p = sub.add_parser(scen_id, help=f"Single order helper for {scen_id}")
         p.add_argument("--user", default=default_user)
         p.add_argument("--product", default="p1")

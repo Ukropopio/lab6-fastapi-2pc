@@ -1,0 +1,34 @@
+sequenceDiagram
+    autonumber
+    participant C as Shop / Coordinator
+    participant R as Amazon RDS MySQL (tx_log)
+    participant W as Warehouse
+    participant B as Bank
+    participant BG as background_worker
+    participant Ops as Operator
+
+    Note over C,R: Durable decision = COMMIT<br/>warehouse_acked = 1; bank_acked = 0
+
+    C->>B: GET /tx/{tx_id}
+    B--xC: Bank unavailable — no response
+    Note over C,R: COMMIT stays unchanged; bank_acked remains 0
+
+    Ops->>B: Restart Bank service
+    Note over BG,R: Worker periodically selects COMMIT/ABORT rows<br/>where warehouse_acked = 0 OR bank_acked = 0
+
+    loop Background reconciliation cycle
+        BG->>R: Load pending decision and ACK flags
+        R-->>BG: tx_id, COMMIT, warehouse_acked = 1, bank_acked = 0
+        BG->>W: GET /tx/{tx_id}
+        W-->>BG: state = COMMITTED (already complete)
+        BG->>R: Keep/set warehouse_acked = 1
+        BG->>B: GET /tx/{tx_id}
+        B-->>BG: state = PREPARED
+        BG->>B: POST /tx/{tx_id}/commit
+        B->>R: bank_tx: PREPARED -> COMMITTED
+        R-->>B: State saved
+        B-->>BG: state = COMMITTED
+        BG->>R: Set bank_acked = 1
+    end
+
+    Note over R: Both ACK flags are now 1
