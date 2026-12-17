@@ -219,7 +219,7 @@ resource "aws_db_instance" "main" {
 }
 
 resource "aws_s3_bucket_public_access_block" "main" {
-  bucket                  = local.receipts_bucket
+  bucket = local.receipts_bucket
   block_public_acls       = true
   block_public_policy     = true
   ignore_public_acls      = true
@@ -228,7 +228,6 @@ resource "aws_s3_bucket_public_access_block" "main" {
 
 resource "aws_s3_bucket_server_side_encryption_configuration" "main" {
   bucket = local.receipts_bucket
-
   rule {
     apply_server_side_encryption_by_default {
       sse_algorithm = "AES256"

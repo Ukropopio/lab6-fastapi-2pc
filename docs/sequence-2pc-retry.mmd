@@ -1,34 +1,37 @@
 sequenceDiagram
     autonumber
-    participant C as Shop / Coordinator
-    participant R as Amazon RDS MySQL (tx_log)
+    participant C as Shop Coordinator
+    participant DB as Amazon RDS MySQL
     participant W as Warehouse
     participant B as Bank
-    participant BG as background_worker
+    participant BG as Background Worker
     participant Ops as Operator
 
-    Note over C,R: Durable decision = COMMIT<br/>warehouse_acked = 1; bank_acked = 0
+    Note over C,DB: Durable decision COMMIT. warehouse_acked is 1. bank_acked is 0.
 
     C->>B: GET /tx/{tx_id}
-    B--xC: Bank unavailable — no response
-    Note over C,R: COMMIT stays unchanged; bank_acked remains 0
+    Note over C,B: Bank is unavailable, so there is no response
+    Note over C,DB: COMMIT remains unchanged and bank_acked remains 0
 
     Ops->>B: Restart Bank service
-    Note over BG,R: Worker periodically selects COMMIT/ABORT rows<br/>where warehouse_acked = 0 OR bank_acked = 0
+
+    Note over BG,DB: Worker selects COMMIT or ABORT rows with at least one missing ACK
 
     loop Background reconciliation cycle
-        BG->>R: Load pending decision and ACK flags
-        R-->>BG: tx_id, COMMIT, warehouse_acked = 1, bank_acked = 0
+        BG->>DB: Load pending decision and ACK flags
+        DB-->>BG: COMMIT. warehouse_acked is 1. bank_acked is 0.
+
         BG->>W: GET /tx/{tx_id}
-        W-->>BG: state = COMMITTED (already complete)
-        BG->>R: Keep/set warehouse_acked = 1
+        W-->>BG: state COMMITTED
+        BG->>DB: Keep warehouse_acked equal to 1
+
         BG->>B: GET /tx/{tx_id}
-        B-->>BG: state = PREPARED
+        B-->>BG: state PREPARED
         BG->>B: POST /tx/{tx_id}/commit
-        B->>R: bank_tx: PREPARED -> COMMITTED
-        R-->>B: State saved
-        B-->>BG: state = COMMITTED
-        BG->>R: Set bank_acked = 1
+        B->>DB: Change bank transaction from PREPARED to COMMITTED
+        DB-->>B: State saved
+        B-->>BG: state COMMITTED
+        BG->>DB: Set bank_acked to 1
     end
 
-    Note over R: Both ACK flags are now 1
+    Note over DB: Both participant ACK flags are now 1

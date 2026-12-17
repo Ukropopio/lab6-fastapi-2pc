@@ -1,0 +1,41 @@
+sequenceDiagram
+    autonumber
+    actor Buyer as Покупець
+    participant Shop as Shop API :8080
+    participant Warehouse as Warehouse :8081
+    participant Bank as Bank :8082
+    participant ShopDB as MySQL / shop DB
+    participant WhDB as MySQL / warehouse DB
+    participant BankDB as MySQL / bank DB
+    participant S3 as Amazon S3
+
+    Buyer->>Shop: POST /orders {user, product, qty}
+    Shop->>ShopDB: Створити замовлення зі статусом PENDING
+    ShopDB-->>Shop: order_id
+
+    Shop->>Warehouse: POST /internal/reserve
+    Warehouse->>WhDB: Атомарний UPDATE stock<br/>SET qty = qty - :requested_qty<br/>WHERE product = :product AND qty >= :requested_qty
+    WhDB-->>Warehouse: rowcount = 1
+    Warehouse-->>Shop: 200 RESERVED
+
+    Shop->>Bank: POST /internal/charge
+    Bank->>BankDB: Умовний UPDATE accounts<br/>SET balance = balance - :amount<br/>WHERE user_id = :user AND balance >= :amount
+
+    alt Коштів достатньо
+        BankDB-->>Bank: rowcount = 1
+        Bank-->>Shop: 200 CHARGED
+        Shop->>ShopDB: UPDATE orders SET status = CONFIRMED
+        Shop->>S3: Зберегти receipts/{order_id}.json
+        S3-->>Shop: Object stored
+        Shop-->>Buyer: HTTP 201 CONFIRMED
+    else Недостатньо коштів
+        BankDB-->>Bank: rowcount = 0
+        Bank-->>Shop: HTTP 402 insufficient_funds
+        Note over Shop,Warehouse: Компенсація: повернути раніше зарезервований товар
+        Shop->>Warehouse: POST /internal/release
+        Warehouse->>WhDB: Повернути qty до stock
+        WhDB-->>Warehouse: COMMIT
+        Warehouse-->>Shop: 200 RELEASED
+        Shop->>ShopDB: UPDATE orders SET status = FAILED
+        Shop-->>Buyer: HTTP 402 insufficient_funds
+    end

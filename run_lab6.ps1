@@ -3,8 +3,8 @@ param(
     [ValidateSet("1.1","1.2","1.3","2.1","2.2","2.3","2.4","2.5","2.6","state","reset")]
     [string]$Scenario,
 
-    [string]$ShopHost = "13.223.186.240",
-    [string]$BankHost = "98.91.223.4",
+    [string]$ShopHost = "100.31.69.179",
+    [string]$BankHost = "54.89.101.45",
     [string]$KeyPath = "$HOME\Downloads\lab6-key.pem",
     [string]$RemoteDir = "/opt/lab6/repo"
 )

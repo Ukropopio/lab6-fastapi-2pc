@@ -34,12 +34,12 @@ variable "key_name" {
 
 variable "ssh_cidr" {
   type        = string
-  description = "89.19.112.85/32"
+  description = "89.19.112.163/32"
 }
 
 variable "repo_url" {
   type        = string
-  description = "https://github.com/USERNAME/lab6-fastapi-2pc.git"
+  description = "https://github.com/Ukropopio/lab6-fastapi-2pc.git"
 }
 
 variable "repo_branch" {

@@ -1,28 +1,49 @@
 sequenceDiagram
-  participant C as Shop / Coordinator
-  participant W as Warehouse
-  participant B as Bank
-  participant D as Shop DB (tx_log)
-  participant S as S3
-  C->>D: INSERT order PENDING + tx STARTED
-  par Phase 1: prepare
-    C->>W: POST /tx/id/prepare (product, qty)
-    W->>W: Conditional UPDATE stock; persist PREPARED
-    W-->>C: YES
-  and
-    C->>B: POST /tx/id/prepare (user, amount)
-    B->>B: Conditional UPDATE balance; persist PREPARED
-    B-->>C: YES
-  end
-  C->>D: Persist COMMIT + order CONFIRMED
-  par Phase 2: commit
-    C->>W: POST /tx/id/commit
-    W->>W: PREPARED -> COMMITTED
-    W-->>C: COMMITTED
-  and
-    C->>B: POST /tx/id/commit
-    B->>B: PREPARED -> COMMITTED
-    B-->>C: COMMITTED
-  end
-  C->>S: PutObject receipts/order_id.json
-  C-->>C: HTTP 201 CONFIRMED
+    autonumber
+    actor U as Buyer
+    participant C as Shop Coordinator
+    participant DB as Amazon RDS MySQL
+    participant W as Warehouse
+    participant B as Bank
+    participant S3 as Amazon S3
+
+    U->>C: POST /orders
+    C->>DB: Create PENDING order and STARTED tx_log record
+
+    par Prepare at Warehouse
+        C->>W: POST /tx/{tx_id}/prepare with product and quantity
+        W->>DB: Conditional stock update and save PREPARED
+        DB-->>W: Reservation saved, one row updated
+        W-->>C: YES
+    and Prepare at Bank
+        C->>B: POST /tx/{tx_id}/prepare with user and amount
+        B->>DB: Conditional balance update and save PREPARED
+        DB-->>B: Funds reserved, one row updated
+        B-->>C: YES
+    end
+
+    Note over C,DB: Both participants voted YES
+    C->>DB: Save COMMIT decision and CONFIRMED order in one DB transaction
+    Note over C,DB: Durable decision is saved before delivery to participants
+
+    C->>W: GET /tx/{tx_id}
+    W-->>C: state PREPARED
+    C->>W: POST /tx/{tx_id}/commit
+    W->>DB: Change warehouse transaction from PREPARED to COMMITTED
+    DB-->>W: State saved
+    W-->>C: state COMMITTED
+    C->>DB: Set warehouse_acked to 1
+
+    C->>B: GET /tx/{tx_id}
+    B-->>C: state PREPARED
+    C->>B: POST /tx/{tx_id}/commit
+    B->>DB: Change bank transaction from PREPARED to COMMITTED
+    DB-->>B: State saved
+    B-->>C: state COMMITTED
+    C->>DB: Set bank_acked to 1
+
+    C->>S3: PutObject receipts/{order_id}.json
+    S3-->>C: Receipt stored
+    C-->>U: HTTP 201 CONFIRMED
+
+    Note over C,DB: Background worker retries participant decisions when an ACK is missing

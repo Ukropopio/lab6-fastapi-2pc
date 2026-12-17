@@ -1,26 +1,41 @@
 sequenceDiagram
-  participant C as Shop / Coordinator
-  participant W as Warehouse
-  participant B as Bank
-  participant D as Shop DB (tx_log)
-  C->>D: INSERT order PENDING + tx STARTED
-  par Prepare
-    C->>W: prepare
-    W->>W: Reserve stock; PREPARED
-    W-->>C: YES
-  and
-    C->>B: prepare
-    B->>B: Balance check fails
-    B-->>C: NO insufficient_funds
-  end
-  C->>D: Persist ABORT + order FAILED
-  par Abort
-    C->>W: abort
-    W->>W: Release reserved stock; ABORTED
-    W-->>C: ABORTED
-  and
-    C->>B: abort
-    B->>B: Record ABORTED (no debit)
-    B-->>C: ABORTED
-  end
-  C-->>C: HTTP 402 insufficient_funds
+    autonumber
+    actor U as Buyer
+    participant C as Shop Coordinator
+    participant DB as Amazon RDS MySQL
+    participant W as Warehouse
+    participant B as Bank
+
+    U->>C: POST /orders
+    C->>DB: Create PENDING order and STARTED tx_log record
+
+    par Prepare at Warehouse
+        C->>W: POST /tx/{tx_id}/prepare
+        W->>DB: Reserve stock and save PREPARED
+        DB-->>W: Reservation saved
+        W-->>C: YES
+    and Prepare at Bank
+        C->>B: POST /tx/{tx_id}/prepare
+        B->>DB: Conditional balance update affects zero rows
+        B->>DB: Save bank transaction as ABORTED
+        DB-->>B: Failed prepare saved
+        B-->>C: NO - insufficient_funds
+    end
+
+    Note over C,DB: At least one participant voted NO
+    C->>DB: Save decision ABORT and order status FAILED
+
+    C->>W: GET /tx/{tx_id}
+    W-->>C: state PREPARED
+    C->>W: POST /tx/{tx_id}/abort
+    W->>DB: Restore reserved quantity and save ABORTED
+    DB-->>W: State saved
+    W-->>C: state ABORTED
+    C->>DB: Set warehouse_acked to 1
+
+    C->>B: GET /tx/{tx_id}
+    B-->>C: state ABORTED
+    C->>DB: Set bank_acked to 1
+
+    C-->>U: HTTP 402 insufficient_funds
+    Note over C,DB: No receipt is uploaded for an aborted order

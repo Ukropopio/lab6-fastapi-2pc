@@ -10,7 +10,8 @@ OUT="/tmp/db-backup-${STAMP}"
 mkdir -p "$OUT"
 for DB in shop warehouse bank; do
   mysqldump --host="$DB_HOST" --port="${DB_PORT:-3306}" --user="$DB_USER" \
-    --single-transaction --routines --triggers "$DB" | gzip > "$OUT/${DB}.sql.gz"
+  --single-transaction --no-tablespaces --routines --triggers "$DB" \
+  | gzip > "$OUT/${DB}.sql.gz"
 done
 aws s3 cp "$OUT/" "s3://${S3_BUCKET}/backups/${STAMP}/" --recursive
 rm -rf "$OUT"

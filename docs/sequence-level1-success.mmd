@@ -1,19 +1,25 @@
 sequenceDiagram
-  participant U as Buyer
-  participant S as FastAPI Shop
-  participant W as FastAPI Warehouse
-  participant B as FastAPI Bank
-  participant D as RDS MySQL
-  participant R as S3
-  U->>S: POST /orders
-  S->>W: POST /internal/reserve
-  W->>D: Conditional UPDATE stock WHERE qty >= requested
-  D-->>W: One row updated
-  W-->>S: 200 RESERVED
-  S->>B: POST /internal/charge
-  B->>D: Conditional UPDATE balance WHERE balance >= amount
-  D-->>B: One row updated
-  B-->>S: 200 CHARGED
-  S->>D: UPDATE orders SET CONFIRMED
-  S->>R: PutObject receipts/{order_id}.json
-  S-->>U: 201 CONFIRMED
+    autonumber
+    actor U as Buyer
+    participant S as Shop API
+    participant W as Warehouse
+    participant B as Bank
+    participant R as Amazon RDS MySQL
+
+    U->>S: POST /orders
+    S->>R: INSERT order with status PENDING
+
+    S->>W: POST /internal/reserve
+    W->>R: Conditional UPDATE stock<br/>qty = qty - requested WHERE qty >= requested
+    R-->>W: One row updated
+    W->>R: Set warehouse_tx state = COMMITTED
+    W-->>S: 200 RESERVED
+
+    S->>B: POST /internal/charge
+    B->>R: Conditional UPDATE accounts<br/>balance = balance - amount WHERE balance >= amount
+    R-->>B: One row updated
+    B->>R: Set bank_tx state = COMMITTED
+    B-->>S: 200 CHARGED
+
+    S->>R: UPDATE orders SET status = CONFIRMED
+    S-->>U: HTTP 201 CONFIRMED

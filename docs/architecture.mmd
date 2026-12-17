@@ -1,31 +1,50 @@
-flowchart LR
-  Internet((Internet))
-  S3[(Amazon S3\nreceipts/ and backups/)]
+flowchart TB
+    Buyer((Buyer)) --> Internet((Internet))
 
-  subgraph VPC[Default VPC — us-east-1]
-    subgraph SGShop[Security Group: shop-sg]
-      Shop[EC2 t3.micro\nFastAPI Shop :8080\n2PC coordinator]
+    subgraph AWS["AWS Cloud — us-east-1"]
+        direction TB
+
+        subgraph VPC["Default VPC"]
+            direction LR
+
+            subgraph SHOP_SG["EC2 + Security Group: shop-sg"]
+                direction TB
+                Shop["EC2 t3.micro<br/>FastAPI Shop :8080<br/>2PC coordinator<br/><br/>Inbound: TCP 8080 from Internet"]
+            end
+
+            subgraph PARTICIPANT_SGS["Application Security Groups"]
+                direction TB
+                subgraph WH_SG["EC2 + Security Group: warehouse-sg"]
+                    direction TB
+                    Warehouse["EC2 t3.micro<br/>FastAPI Warehouse :8081<br/><br/>Inbound: TCP 8081 from shop-sg"]
+                end
+                subgraph BANK_SG["EC2 + Security Group: bank-sg"]
+                    direction TB
+                    Bank["EC2 t3.micro<br/>FastAPI Bank :8082<br/><br/>Inbound: TCP 8082 from shop-sg"]
+                end
+            end
+
+            subgraph RDS_SG["Security Group: rds-sg"]
+                direction TB
+                RDS[("Amazon RDS MySQL<br/>One DB instance<br/>Separate databases:<br/>shop / warehouse / bank<br/><br/>Inbound: TCP 3306 only<br/>from application Security Groups")]
+            end
+        end
+
+        S3[("Amazon S3 bucket<br/>receipts/ and backups/<br/><br/>Access: LabInstanceProfile<br/>s3:PutObject")]
     end
 
-    subgraph SGParticipants[Security Groups: warehouse-sg / bank-sg]
-      Warehouse[EC2 t3.micro\nFastAPI Warehouse :8081]
-      Bank[EC2 t3.micro\nFastAPI Bank :8082]
-    end
+    Internet -->|"HTTP TCP 8080"| Shop
 
-    subgraph SGRDS[Security Group: rds-sg — inbound MySQL only from app SGs]
-      RDS[(One Amazon RDS MySQL\nDB: shop | warehouse | bank)]
-    end
-  end
+    Shop -->|"Private HTTP :8081<br/>2PC prepare / commit / abort"| Warehouse
+    Shop -->|"Private HTTP :8082<br/>2PC prepare / commit / abort"| Bank
 
-  Internet -->|HTTP 8080 only| Shop
-  Shop -->|Internal HTTP 8081| Warehouse
-  Shop -->|Internal HTTP 8082| Bank
-  Shop -->|TCP 3306 / shop DB| RDS
-  Warehouse -->|TCP 3306 / warehouse DB| RDS
-  Bank -->|TCP 3306 / bank DB| RDS
-  Shop -->|LabInstanceProfile / PutObject| S3
-  Shop -.->|2PC prepare / commit / abort| Warehouse
-  Shop -.->|2PC prepare / commit / abort| Bank
+    Shop -->|"TCP 3306 / shop DB"| RDS
+    Warehouse -->|"TCP 3306 / warehouse DB"| RDS
+    Bank -->|"TCP 3306 / bank DB"| RDS
 
-  classDef net fill:#f4f4f4,stroke:#777,color:#111;
-  class Internet net;
+    Shop -->|"S3 PutObject: receipts + backups"| S3
+
+    classDef service fill:#e8f1fb,stroke:#356a9a,color:#14283d,stroke-width:1.5px;
+    classDef storage fill:#f4f0df,stroke:#8a7838,color:#30290f,stroke-width:1.5px;
+    class Shop,Warehouse,Bank service;
+    class RDS,S3 storage;
