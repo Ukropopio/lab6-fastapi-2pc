@@ -757,6 +757,84 @@ def cmd_2_5_prep(args: argparse.Namespace) -> None:
     print(f"Saved results: {json_path}")
 
 
+def cmd_single_order(args: argparse.Namespace, scenario_name: str) -> None:
+    """
+    Execute one order for scenario 2.5.
+    u10 is expected to buy the last item.
+    u11 is expected to receive out_of_stock.
+    This command must NOT reset the database.
+    """
+    order_res = post_order(
+        args.shop_url,
+        args.user,
+        args.product,
+        args.qty,
+        timeout=args.timeout,
+    )
+
+    print(f"=== SCENARIO {scenario_name}: single order ===")
+    print(json.dumps(order_res, indent=2, ensure_ascii=False))
+
+    if scenario_name == "2.5-u10":
+        checks = {
+            "u10_order_confirmed": (
+                order_res["http_status"] == 201
+                and order_res["order_status"] == "CONFIRMED"
+            ),
+        }
+    elif scenario_name == "2.5-u11":
+        checks = {
+            "u11_rejected_out_of_stock": (
+                order_res["http_status"] == 409
+                and order_res["error"] == "out_of_stock"
+            ),
+        }
+    else:
+        checks = {"unknown_scenario": False}
+
+    state_res = None
+    summary = None
+
+    if not args.skip_state:
+        state_res = get_state(args.shop_url, timeout=args.timeout)
+        summary = summarize_state(state_res)
+
+        print("=== GET /state ===")
+        print(json.dumps(state_res, indent=2, ensure_ascii=False))
+
+        print("=== SUMMARY ===")
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+
+    print("=== ASSERTIONS ===")
+    print(json.dumps(checks, indent=2, ensure_ascii=False))
+
+    slug = utc_now_slug()
+    safe_scenario = scenario_name.replace(".", "_")
+    json_path = os.path.join(
+        args.results_dir,
+        f"scenario_{safe_scenario}_{slug}.json",
+    )
+
+    payload = {
+        "scenario": scenario_name,
+        "timestamp_utc": slug,
+        "shop_url": args.shop_url,
+        "order": order_res,
+        "state": state_res,
+        "summary": summary,
+        "checks": checks,
+        "passed": all(checks.values()),
+    }
+
+    save_json(json_path, payload)
+    print(f"Saved results: {json_path}")
+
+    if not all(checks.values()):
+        raise RuntimeError(
+            f"Scenario {scenario_name} did not meet expected assertions."
+        )
+
+
 def cmd_2_6(args: argparse.Namespace) -> None:
     run_20_concurrent(args, "2.6", label=args.label)
 
