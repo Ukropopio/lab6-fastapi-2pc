@@ -51,6 +51,5 @@ set_delay 30
 sudo systemctl restart shop
 wait_shop
 
-python3 "$SCRIPT_DIR/lab6_tests.py" 2.3 \
-  --user "${1:-u1}" \
-  --timeout 180
+python3 "$SCRIPT_DIR/lab6_tests.py" --timeout 180 2.3 \
+  --user "${1:-u1}"
