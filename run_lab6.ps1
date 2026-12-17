@@ -5,6 +5,9 @@ param(
 
     [string]$ShopHost = "100.31.69.179",
     [string]$BankHost = "54.89.101.45",
+    [string]$WarehouseHost = "54.162.89.209",
+    [ValidateSet("naive", "atomic")]
+    [string]$Mode = "naive",
     [string]$KeyPath = "$HOME\Downloads\lab6-key.pem",
     [string]$RemoteDir = "/opt/lab6/repo",
     [int]$TimeoutSec = 360
@@ -38,6 +41,80 @@ function Invoke-SshCommand {
     if ($output) { $output | ForEach-Object { Write-Host $_ } }
     if ($exitCode -ne 0) {
         throw "SSH command on $HostName failed with exit code $exitCode."
+    }
+}
+
+function Invoke-SshCapture {
+    param(
+        [Parameter(Mandatory = $true)][string]$HostName,
+        [Parameter(Mandatory = $true)][string]$Command
+    )
+    $sshArgs = @(
+        "-T", "-i", $KeyPath,
+        "-o", "BatchMode=yes",
+        "-o", "ConnectTimeout=10",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "ec2-user@$HostName",
+        $Command
+    )
+    $output = & $SshExe @sshArgs 2>&1
+    $exitCode = $LASTEXITCODE
+    $text = ($output | ForEach-Object { "$_" }) -join "`n"
+    if ($exitCode -ne 0) {
+        throw "SSH read command on $HostName failed with exit code $exitCode. $text"
+    }
+    return $text.Trim()
+}
+
+function Set-WarehouseNaiveReservation {
+    param([AllowEmptyString()][string]$Line)
+
+    if ($Line -and $Line -notmatch '^NAIVE_RESERVATION=[01]$') {
+        throw "Refusing unexpected NAIVE_RESERVATION value: $Line"
+    }
+
+    $command = "sudo sed -i '/^NAIVE_RESERVATION=/d' /etc/lab6-warehouse.env"
+    if ($Line) {
+        $command += " && printf '%s\n' '$Line' | sudo tee -a /etc/lab6-warehouse.env >/dev/null"
+    }
+    $command += " && sudo systemctl restart warehouse && for i in `$(seq 1 30); do curl -fsS http://127.0.0.1:8081/health >/dev/null 2>&1 && exit 0; sleep 1; done; echo Warehouse health check timed out >&2; exit 1"
+
+    Invoke-SshCommand -HostName $WarehouseHost -Command $command
+}
+
+function Invoke-Scenario12 {
+    if ($Mode -eq "atomic") {
+        Write-Host "Running scenario 1.2 in atomic mode..." -ForegroundColor Yellow
+        Invoke-SshCommand -HostName $ShopHost -Command "cd $RemoteDir && bash scripts/scenario_1_2.sh atomic"
+        return
+    }
+
+    if ([string]::IsNullOrWhiteSpace($WarehouseHost)) {
+        throw "Naive scenario 1.2 requires the Warehouse EC2 public IP. Run: .\\run_lab6.ps1 1.2 -WarehouseHost <WAREHOUSE_PUBLIC_IP>"
+    }
+
+    Write-Host "Reading the current Warehouse NAIVE_RESERVATION setting..." -ForegroundColor Yellow
+    $originalLine = Invoke-SshCapture -HostName $WarehouseHost -Command "sudo grep -m1 '^NAIVE_RESERVATION=' /etc/lab6-warehouse.env || true"
+    if ($originalLine -and $originalLine -notmatch '^NAIVE_RESERVATION=[01]$') {
+        throw "Unexpected original Warehouse setting '$originalLine'. No changes were made."
+    }
+
+    $restoreRequired = $false
+    try {
+        # Set this before the SSH call so cleanup also runs if restart/health-check fails.
+        $restoreRequired = $true
+        Write-Host "Enabling NAIVE_RESERVATION=1 on Warehouse..." -ForegroundColor Yellow
+        Set-WarehouseNaiveReservation -Line "NAIVE_RESERVATION=1"
+
+        Write-Host "Running 20 concurrent buyers against the naive Warehouse implementation..." -ForegroundColor Yellow
+        Invoke-SshCommand -HostName $ShopHost -Command "cd $RemoteDir && bash scripts/scenario_1_2.sh naive"
+    }
+    finally {
+        if ($restoreRequired) {
+            Write-Host "Restoring the original Warehouse NAIVE_RESERVATION setting..." -ForegroundColor Yellow
+            Set-WarehouseNaiveReservation -Line $originalLine
+            Write-Host "Warehouse configuration restored." -ForegroundColor Green
+        }
     }
 }
 
@@ -233,6 +310,7 @@ function Invoke-Scenario24 {
 }
 
 switch ($Scenario) {
+    "1.2" { Invoke-Scenario12; break }
     "2.2" { Invoke-Scenario22; break }
     "2.3" { Invoke-SshCommand -HostName $ShopHost -Command "cd $RemoteDir && bash scripts/scenario_2_3.sh"; break }
     "2.4" { Invoke-Scenario24; break }
