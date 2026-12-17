@@ -56,7 +56,6 @@ sudo systemctl restart shop
 wait_shop
 
 # Timeout must exceed DECISION_DELAY plus participant/network processing time.
-python3 "$SCRIPT_DIR/lab6_tests.py" 2.4 \
+python3 "$SCRIPT_DIR/lab6_tests.py" --timeout 240 2.4 \
   --user "${1:-u1}" \
-  --bank-url "$BANK_URL" \
-  --timeout 240
+  --bank-url "$BANK_URL"
